@@ -27,14 +27,15 @@ from sklearn.preprocessing import LabelEncoder
 from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score, f1_score, accuracy_score
 
 from dataclasses import dataclass
+from pathlib import Path
 import time
 
-from MME import *
-from train import *
 from functools import reduce
 
 import torch
 import torch.nn as nn
+from torch import optim
+import torch.nn.functional as F
 from torch.utils.data import TensorDataset, DataLoader, random_split
 
 __all__ = [
@@ -47,7 +48,58 @@ __all__ = [
     "metric_table"
 ]
 
-import numpy as np
+class MultiOmicEncoder(nn.Module):
+    """
+    One independent encoder per omic view, followed by a shared classifier.
+
+    Architecture
+    ------------
+    For each omic view:
+      Input_i → Linear(dim_i → view_embedding_dim) → ReLU → Dropout
+
+    Then:
+      concat(all view embeddings)
+        → Linear(joint_dim → hidden_dim) → ReLU → Dropout
+        → Linear(hidden_dim → n_classes)
+    """
+
+    def __init__(
+        self,
+        input_dims: dict[str, int],
+        view_embedding_dim: int = 16,
+        hidden_dim: int = 64,
+        n_classes: int = 2,
+        dropout: float = 0.25,
+    ) -> None:
+        super().__init__()
+
+        self.view_names = list(input_dims.keys())
+
+        # One small encoder per omic view.
+        self.encoders = nn.ModuleDict({
+            name: nn.Sequential(
+                nn.Linear(dim, view_embedding_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            )
+            for name, dim in input_dims.items()
+        })
+
+        joint_dim = view_embedding_dim * len(input_dims)
+
+        # Shared classifier over the concatenated embeddings.
+        self.classifier = nn.Sequential(
+            nn.Linear(joint_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, n_classes),
+        )
+
+    def forward(self, x_dict: dict[str, torch.Tensor]) -> torch.Tensor:
+        # Encode each view, then concatenate
+        zs = [self.encoders[name](x_dict[name]) for name in self.view_names]
+        z = torch.cat(zs, dim=1)
+        return self.classifier(z)
 
 def metric_table(results: dict, metric: str, decimals: int = 3,
                         sort_by_mean: bool = False, descending: bool = True,
@@ -111,13 +163,14 @@ def metric_table(results: dict, metric: str, decimals: int = 3,
 def train_mme_classifier_multi(
     data_dict,
     test_size=0.2,
+    view_names=None,
     random_state=42,
     cv_splits=5,
     tune_hyperparams=True,
-    save_path=None
+    save_path=None,
 ):
     """
-    Torch per-modality CV using MME as the model backbone.
+    Cross-validated training of MultiOmicEncoder across all views jointly.
 
     Parameters
     ----------
@@ -127,112 +180,157 @@ def train_mme_classifier_multi(
           "Mod 2": {"X": X2, "y": y2},
           ...
         }
-        Assumes same sample order across modalities (same patients in the same order).
+        Assumes same sample order and labels across modalities.
     test_size : float
     random_state : int
     cv_splits : int
     tune_hyperparams : bool
     save_path : str or Path or None
-        If provided, saves the CV scores dict as JSON.
 
     Returns
     -------
-    cv_scores_by_mod : dict
-        {"Mod name": {"fit_time": [...], "score_time": [...],
-                      "test_accuracy": [...], "test_f1_macro": [...],
-                      "test_roc_auc_ovr": [...]}, ...}
+    cv_scores : dict
+        {"MultiOmicEncoder": {"fit_time": [...], "score_time": [...],
+                              "test_accuracy": [...], "test_f1_macro": [...],
+                              "test_roc_auc_ovr": [...]}}
     """
-    import json
-    import time
-    from pathlib import Path
-    from typing import Any, Dict, List
 
-    import numpy as np
-    import torch
-    from torch import nn
-    from torch.utils.data import DataLoader, TensorDataset
-    from sklearn.model_selection import StratifiedShuffleSplit, StratifiedKFold
-    from sklearn.preprocessing import LabelEncoder
-
-    # Device
+    # ── Device ─────────────────────────────────────────────────────────────
     if torch.backends.mps.is_available():
         device = torch.device("mps")
     elif torch.cuda.is_available():
         device = torch.device("cuda")
     else:
         device = torch.device("cpu")
+    print(f'Using device : {device}')
 
-    # 1) Define shared splits/folds from the first modality's labels
-    first_key = next(iter(data_dict))
-    y_ref = np.asarray(data_dict[first_key]["y"])
+    # ── 1) Prepare data ────────────────────────────────────────────────────────
+    
+    # Handle list-of-arrays format:
+    # {"multiomics": {"X": [proteomics, transcriptomics], "y": y}}
+    first_key  = next(iter(data_dict))
+    entry      = data_dict[first_key]
+    X_list     = entry["X"]   # list of arrays, one per view
+    y_raw      = entry["y"]
+    
+    le    = LabelEncoder()
+    y_enc = le.fit_transform(np.asarray(y_raw))
+    n_classes = len(le.classes_)
+    
+    # Auto-assign view names from list position
+    # Override with view_names param if you want custom labels
+    view_names_auto = [f"View_{i}" for i in range(len(X_list))]
+    
+    X_by_view  = {name: np.asarray(X) for name, X in zip(view_names_auto, X_list)}
+    input_dims = {name: X.shape[1] for name, X in X_by_view.items()}
+    view_names = list(input_dims.keys())
 
+    # ── 2) CV splits ───────────────────────────────────────────────────────
     skf = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=random_state)
-    cv_splits_list = list(skf.split(np.zeros_like(y_ref), y_ref))
+    cv_splits_list = list(skf.split(np.zeros(len(y_enc)), y_enc))
 
-    # 2) Hyperparameter grid (adapt as needed)
+    # ── 3) Hyperparameter grid ─────────────────────────────────────────────
     grid: List[Dict[str, Any]] = [
-        {"hidden": 16,  "lr": 1e-3, "weight_decay": 1e-4},
-        {"hidden": 32, "lr": 1e-3, "weight_decay": 1e-4},
-        {"hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4},
-        {"hidden": 16,  "lr": 1e-4, "weight_decay": 1e-4},
-        {"hidden": 32, "lr": 1e-4, "weight_decay": 1e-4},
-        {"hidden": 64,  "lr": 1e-4, "weight_decay": 1e-4},
+        {"view_emb": 16, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+        {"view_emb": 16, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+        {"view_emb": 32, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+        {"view_emb": 32, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+        {"view_emb": 16, "hidden": 64,  "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
+        {"view_emb": 32, "hidden": 128, "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
     ]
 
-    def _build_mme(n_features: list, n_classes: int, cfg: Dict[str, Any]):
-        # MME expects input_shapes (list), hidden, heads, n_classes
-        heads = []
-        model = MME(n_features, cfg["hidden"], heads, n_classes)
-        return model.to(device)
+    # ── Inner helpers ──────────────────────────────────────────────────────
+    def _build_model(cfg):
+        return MultiOmicEncoder(
+            input_dims=input_dims,
+            view_embedding_dim=cfg["view_emb"],
+            hidden_dim=cfg["hidden"],
+            n_classes=n_classes,
+            dropout=cfg["dropout"],
+        ).to(device)
 
-    def _train_one_mme(
-        X_tr: np.ndarray, y_tr: np.ndarray, X_val: np.ndarray, y_val: np.ndarray, MME_input_shapes : list,
-        n_classes: int, cfg: Dict[str, Any], patience: int = 50, max_epochs: int = 500, batch_size: int = 1024
+    def _make_tensors(X_views):
+        """Standardise each view and return list of float32 tensors + scalers."""
+        tensors, scalers = [], {}
+        for name, X in X_views.items():
+            mean, std = _standardize_fit(X)
+            X_s = _standardize_apply(X, mean, std)
+            scalers[name] = (mean, std)
+            tensors.append(torch.as_tensor(X_s, dtype=torch.float32))
+        return tensors, scalers
+
+    def _apply_scalers(X_views, scalers):
+        """Apply pre-fit scalers to a dict of arrays, return list of tensors."""
+        return [
+            torch.as_tensor(
+                _standardize_apply(X_views[name], *scalers[name]),
+                dtype=torch.float32,
+            )
+            for name in view_names
+        ]
+
+    def _batch_to_dict(x_views_batch):
+        """Convert list of per-view tensors to x_dict for model.forward()."""
+        return {name: x_views_batch[i].to(device) for i, name in enumerate(view_names)}
+
+    def _train_one(
+        X_tr_views,
+        y_tr,
+        X_va_views,
+        y_va,
+        cfg,
+        patience=50,
+        max_epochs=500,
+        batch_size=1024,
     ):
         t0 = time.time()
 
-        mean, std = _standardize_fit(X_tr)
-        X_tr_s = _standardize_apply(X_tr, mean, std)
-        X_val_s = _standardize_apply(X_val, mean, std)
+        Xtr_tensors, scalers = _make_tensors(X_tr_views)
+        Xva_tensors = _apply_scalers(X_va_views, scalers)
 
-        Xtr_t, ytr_t = _to_tensor(X_tr_s, y_tr)
-        Xva_t, yva_t = _to_tensor(X_val_s, y_val)
+        ytr_t = torch.as_tensor(y_tr, dtype=torch.long)
+        yva_t = torch.as_tensor(y_va, dtype=torch.long)
 
-        train_ds = TensorDataset(Xtr_t, ytr_t)
-        val_ds = TensorDataset(Xva_t, yva_t)
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-        val_loader = DataLoader(val_ds, batch_size=2048, shuffle=False)
+        train_loader = DataLoader(
+            TensorDataset(*Xtr_tensors, ytr_t),
+            batch_size=batch_size,
+            shuffle=True,
+        )
+        val_loader = DataLoader(
+            TensorDataset(*Xva_tensors, yva_t),
+            batch_size=2048,
+            shuffle=False,
+        )
 
-        model = _build_mme(MME_input_shapes, n_classes, cfg)
+        model = _build_model(cfg)
         criterion = nn.CrossEntropyLoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+        optimizer = optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
         scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=50, gamma=0.5)
 
-        best_state = None
-        best_val = float("inf")
-        bad = 0
+        best_state, best_val, bad = None, float("inf"), 0
 
-        for epoch in range(max_epochs):
+        for _ in range(max_epochs):
+            # ---- train ----
             model.train()
-            epoch_loss = 0.0
-            for xb, yb in train_loader:
+            for batch in train_loader:
+                *x_views, yb = batch
                 optimizer.zero_grad(set_to_none=True)
-                logits = model(xb)
-                loss = criterion(logits, yb)
+                loss = criterion(model(_batch_to_dict(x_views)), yb.to(device))
                 loss.backward()
                 optimizer.step()
                 scheduler.step()
-                epoch_loss += float(loss.item()) * xb.size(0)
 
-            # val loss
+            # ---- validate ----
             model.eval()
             val_loss = 0.0
             with torch.no_grad():
-                for xb, yb in val_loader:
-                    logits = model(xb)
-                    loss = criterion(logits, yb)
-                    val_loss += float(loss.item()) * xb.size(0)
-            val_loss /= len(val_ds)
+                for batch in val_loader:
+                    *x_views, yb = batch
+                    val_loss += (
+                        criterion(model(_batch_to_dict(x_views)), yb.to(device)).item()
+                        * yb.size(0)
+                    )
+            val_loss /= len(yva_t)
 
             if val_loss < best_val - 1e-6:
                 best_val = val_loss
@@ -243,114 +341,103 @@ def train_mme_classifier_multi(
                 if bad >= patience:
                     break
 
-        if best_state is not None:
+        if best_state:
             model.load_state_dict(best_state)
 
-        # Attach scaler for downstream eval
-        model.mean_ = mean
-        model.std_ = std
+        model.scalers_ = scalers
+        return model, time.time() - t0
 
-        fit_time = time.time() - t0
-        return model, fit_time
-
-    def _eval_on_val(model, X_val: np.ndarray, y_val: np.ndarray, n_classes: int):
-        # Use stored mean/std
-        #X_val_s = _standardize_apply(X_val, model.mean_, model.std_)
-        X_val_t, _ = _to_tensor(X_val, None)
-        loader = DataLoader(TensorDataset(X_val_t), batch_size=2048, shuffle=False)
-        probs = []
+    def _evaluate(model, X_views, y_true):
+        t0 = time.time()
+        tensors = _apply_scalers(X_views, model.scalers_)
         model.eval()
         with torch.no_grad():
-            for (xb,) in loader:
-                logits = model(xb)
-                probs.append(torch.softmax(logits, dim=1).detach().cpu().numpy())
-        proba = np.vstack(probs)
-        metrics = _evaluate_probs(y_val, proba, classes_=np.arange(n_classes))
-        return metrics
+            probs = torch.softmax(model(_batch_to_dict(tensors)), dim=1).cpu().numpy()
+        score_time = time.time() - t0
 
-    def to_serializable_cv(cv_dict):
-        out = {}
-        for k, v in cv_dict.items():
-            out[k] = v.tolist() if hasattr(v, "tolist") else v
-        return out
+        preds = probs.argmax(axis=1)
+        acc = accuracy_score(y_true, preds)
+        f1 = f1_score(y_true, preds, average="macro", zero_division=0)
+        roc = (
+            roc_auc_score(y_true, probs[:, 1])
+            if n_classes == 2
+            else roc_auc_score(y_true, probs, multi_class="ovr", average="macro")
+        )
+        return acc, f1, roc, score_time
 
-    cv_scores_by_mod = {}
+    # ── 4) CV loop ─────────────────────────────────────────────────────────
+    scores = {
+        k: []
+        for k in [
+            "fit_time",
+            "score_time",
+            "test_accuracy",
+            "test_f1_macro",
+            "test_roc_auc_ovr",
+        ]
+    }
 
-    # 3) Loop modalities with shared folds
-    for mod_name, payload in data_dict.items():
-        MME_input_shapes = [mod.shape[1] for mod in payload["X"]]
-        X = np.asarray(reduce(merge_dfs , payload["X"]), dtype=np.float32)
-        y = np.asarray(payload["y"])
+    for fold, (tr_idx, va_idx) in enumerate(cv_splits_list):
+        print(f"Fold {fold + 1}/{cv_splits} ...", end=" ")
 
-        if len(y) != len(y_ref):
-            raise ValueError(f"Modality {mod_name}: y length differs from reference.")
+        X_tr_views = {name: X[tr_idx] for name, X in X_by_view.items()}
+        X_va_views = {name: X[va_idx] for name, X in X_by_view.items()}
+        y_tr, y_va = y_enc[tr_idx], y_enc[va_idx]
 
-        # Encode labels 0..K-1
-        le = LabelEncoder()
-        y = le.fit_transform(y)
-        n_classes = len(le.classes_)
-
-        # Hyperparameter tuning
-        best_cfg = grid[0]
+        # Optional hyperparameter tuning via inner CV
         if tune_hyperparams:
-            best_score = -np.inf
+            inner_skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=random_state)
+            in_tr, in_va = next(inner_skf.split(np.zeros(len(y_tr)), y_tr))
+
+            best_cfg, best_inner_acc = grid[0], -1.0
             for cfg in grid:
-                fold_scores = []
-                for tr_idx, val_idx in cv_splits_list:
-                    X_tr, X_val = X[tr_idx], X[val_idx]
-                    y_tr, y_val = y[tr_idx], y[val_idx]
-                    model, _fit_time = _train_one_mme(
-                        X_tr, y_tr, X_val, y_val, MME_input_shapes,  n_classes=n_classes,
-                        cfg=cfg, patience=50, max_epochs=500, batch_size=1024
-                    )
-                    metrics = _eval_on_val(model, X_val, y_val, n_classes=n_classes)
-                    fold_scores.append(metrics["f1_macro"])
-                avg = float(np.mean(fold_scores))
-                if avg > best_score:
-                    best_score = avg
-                    best_cfg = cfg
+                m, _ = _train_one(
+                    {n: X[in_tr] for n, X in X_tr_views.items()},
+                    y_tr[in_tr],
+                    {n: X[in_va] for n, X in X_tr_views.items()},
+                    y_tr[in_va],
+                    cfg,
+                    max_epochs=100,
+                )
+                acc, _, _, _ = _evaluate(
+                    m,
+                    {n: X[in_va] for n, X in X_tr_views.items()},
+                    y_tr[in_va],
+                )
+                if acc > best_inner_acc:
+                    best_inner_acc, best_cfg = acc, cfg
+        else:
+            best_cfg = grid[0]
 
-        # Cross-validated scores with chosen/best cfg
-        fit_times, score_times = [], []
-        test_accuracy, test_f1_macro, test_roc_auc_ovr = [], [], []
+        # Full fold training and evaluation
+        model, fit_time = _train_one(X_tr_views, y_tr, X_va_views, y_va, best_cfg)
+        acc, f1, roc, score_time = _evaluate(model, X_va_views, y_va)
 
-        print(best_cfg)
-        for tr_idx, val_idx in cv_splits_list:
-            X_tr, X_val = X[tr_idx], X[val_idx]
-            y_tr, y_val = y[tr_idx], y[val_idx]
+        scores["fit_time"].append(fit_time)
+        scores["score_time"].append(score_time)
+        scores["test_accuracy"].append(acc)
+        scores["test_f1_macro"].append(f1)
+        scores["test_roc_auc_ovr"].append(roc)
 
-            model, fit_time = _train_one_mme(
-                X_tr, y_tr, X_val, y_val, MME_input_shapes, n_classes=n_classes,
-                cfg=best_cfg, patience=100, max_epochs=1000, batch_size=1024
+        print(f"acc={acc:.3f}  f1={f1:.3f}  roc_auc={roc:.3f}")
+
+    # ── 5) Save (optional) ─────────────────────────────────────────────────
+    result = {"MultiOmicEncoder": scores}
+
+    if save_path is not None:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(save_path, "w") as f:
+            json.dump(
+                {
+                    k: {m: [float(v) for v in vals] for m, vals in v.items()}
+                    for k, v in result.items()
+                },
+                f,
+                indent=2,
             )
 
-            t0 = time.time()
-            metrics = _eval_on_val(model, X_val, y_val, n_classes=n_classes)
-            score_time = time.time() - t0
+    return result
 
-            test_accuracy.append(metrics["accuracy"])
-            test_f1_macro.append(metrics["f1_macro"])
-            test_roc_auc_ovr.append(metrics["roc_auc_ovr"])
-            fit_times.append(fit_time)
-            score_times.append(score_time)
-
-        cv_res = {
-            "fit_time": np.array(fit_times),
-            "score_time": np.array(score_times),
-            "test_accuracy": np.array(test_accuracy),
-            "test_f1_macro": np.array(test_f1_macro),
-            "test_roc_auc_ovr": np.array(test_roc_auc_ovr),
-        }
-        cv_scores_by_mod[mod_name] = to_serializable_cv(cv_res)
-
-    # 4) Optional save
-    if save_path is not None:
-        save_path = Path(save_path)
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        with save_path.open("w") as f:
-            json.dump(cv_scores_by_mod, f, indent=2)
-
-    return cv_scores_by_mod
 
 
 def train_torch_two_layer_classifier_multi(
@@ -717,7 +804,7 @@ def _train_one(
     lr: float = 1e-3,
     weight_decay: float = 1e-4,
     dropout: float = 0.0,
-    batch_size: int = 128,
+    batch_size: int = 1024,
     max_epochs: int = 500,
     early_stopping: bool = True,
     patience: int = 50,
