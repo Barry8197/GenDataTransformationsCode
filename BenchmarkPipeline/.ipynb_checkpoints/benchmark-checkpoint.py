@@ -571,8 +571,7 @@ def train_linear_classifier_multi(
 
     # Hyperparameter grid (if tuning)
     param_grid = {
-        "clf__C": [0.01, 0.1, 1.0, 10.0],
-        "clf__penalty": ["l2"],  # keep simple
+        "clf__C": [0.01, 0.1, 1.0, 10.0]
     }
 
     # Common scoring (as in your original)
@@ -998,8 +997,7 @@ def train_linear_classifier(
     if tune_hyperparams:
         # Simple grid over C (regularisation strength)
         param_grid = {
-            "clf__C": [0.01, 0.1, 1.0, 10.0],
-            "clf__penalty": ["l2"],  # keep simple; liblinear supports l1/l2
+            "clf__C": [0.01, 0.1, 1.0, 10.0]
         }
         grid = GridSearchCV(
             base_pipe,
@@ -1042,6 +1040,132 @@ def train_linear_classifier(
     cm = confusion_matrix(y_test, y_pred)
 
     return best_model, cv_scores, report, cm, test_auc
+
+def barplot_from_cv_dicts(
+    results: Union[List[Dict[str, np.ndarray]], Dict[str, Dict[str, np.ndarray]]],
+    key: str,
+    labels: Optional[List[str]] = None,
+    title: Optional[str] = None,
+    ylabel: Optional[str] = None,
+    show_points: bool = True,
+    figsize: Tuple[float, float] = (7, 5),
+    palette: Optional[Union[str, list]] = wes.Darjeeling2_5.hex_colors,
+    y_min: float = 0.5,              # y-axis start
+    errorbar: Union[str, tuple] = "sd",  # 'sd' | 'se' | ('ci', 95)
+    capsize: float = 0.12,           # width of error bar caps
+):
+    """
+    Create a Seaborn bar plot for a chosen key across multiple cross-validated result dicts.
+
+    Parameters
+    ----------
+    results : list of dicts OR dict of name->dict
+        Each dict should contain arrays for keys like 'test_accuracy', 'test_f1_macro', etc.
+    key : str
+        The metric to plot (e.g., 'test_accuracy', 'test_f1_macro', 'test_roc_auc_ovr', 'fit_time').
+    labels : list of str, optional
+        Labels for each dict (used on the x-axis). If `results` is a dict, keys are used as labels.
+    title : str, optional
+        Plot title.
+    ylabel : str, optional
+        Y-axis label (defaults to `key`).
+    show_points : bool, default True
+        Overlay individual CV fold scores as jittered points.
+    figsize : tuple, default (7, 5)
+        Figure size in inches.
+    palette : str or list, optional
+        Seaborn palette name or list of colors.
+    y_min : float, default 0.5
+        Minimum value for the y-axis (0.5 = chance level for binary accuracy).
+    errorbar : str or tuple, default 'sd'
+        Error bar type passed to seaborn:
+            'sd'       → ±1 standard deviation
+            ('ci', 95) → 95% bootstrap confidence interval
+            'se'       → standard error
+    capsize : float, default 0.12
+        Width of the error bar caps.
+
+    Returns
+    -------
+    ax : matplotlib.axes.Axes
+        The bar plot axes.
+    df_long : pd.DataFrame
+        Long-form DataFrame used for plotting with columns ['label', 'value'].
+    """
+
+    # Normalize input to labels + list of dicts
+    if isinstance(results, dict) and all(isinstance(v, dict) for v in results.values()):
+        labels_in = list(results.keys())
+        dicts = list(results.values())
+    elif isinstance(results, list):
+        dicts = results
+        if labels is not None:
+            labels_in = labels
+            if len(labels_in) != len(dicts):
+                raise ValueError("labels length must match number of result dicts.")
+        else:
+            labels_in = [f"Run {i+1}" for i in range(len(dicts))]
+    else:
+        raise TypeError("results must be a list of dicts or a dict[label->dict].")
+
+    # Build long-form DataFrame
+    rows = []
+    for lbl, d in zip(labels_in, dicts):
+        if key not in d:
+            warnings.warn(f"Key '{key}' not found in results for '{lbl}'; skipping.", RuntimeWarning)
+            continue
+        vals = np.asarray(d[key]).ravel()
+        vals = vals[~np.isnan(vals)]
+        rows.extend([{"label": lbl, "value": float(v)} for v in vals])
+
+    df_long = pd.DataFrame(rows)
+    if df_long.empty:
+        raise ValueError(f"No data to plot for key '{key}'. Check your inputs.")
+
+    # Plot
+    fig, ax = plt.subplots(figsize=figsize)
+
+    sns.barplot(
+        data=df_long,
+        x="label",
+        y="value",
+        hue="label",
+        palette=palette,
+        errorbar=errorbar,
+        capsize=capsize,
+        legend=False,
+        ax=ax,
+    )
+
+    if show_points:
+        sns.stripplot(
+            data=df_long,
+            x="label",
+            y="value",
+            color="k",
+            alpha=0.5,
+            size=3,
+            jitter=0.15,
+            ax=ax,
+        )
+
+    # Y-axis start
+    current_top = ax.get_ylim()[1]
+    ax.set_ylim(y_min, current_top)
+
+    # Formatting
+    ax.set_xlabel("")
+    ax.set_ylabel(ylabel if ylabel is not None else key)
+    ax.axhline(y_min, color="grey", linestyle="--", linewidth=0.8, alpha=0.6)
+    if title:
+        ax.set_title(title)
+
+    plt.xticks(rotation=20)
+    sns.despine()
+    plt.tight_layout()
+
+    return ax, df_long
+
 
 def boxplot_from_cv_dicts(
     results: Union[List[Dict[str, np.ndarray]], Dict[str, Dict[str, np.ndarray]]],
