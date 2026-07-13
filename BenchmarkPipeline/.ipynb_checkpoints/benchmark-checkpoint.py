@@ -13,6 +13,7 @@ Functions exported
 import warnings
 from typing import List, Dict, Optional, Union, Tuple, Any
 
+import json
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -281,7 +282,7 @@ def train_mme_classifier_multi(
         cfg,
         patience=50,
         max_epochs=500,
-        batch_size=1024,
+        batch_size=2156,
     ):
         t0 = time.time()
 
@@ -502,7 +503,7 @@ def train_torch_two_layer_classifier_multi(
         #mean, std = model.mean_, model.std_
         #X_val_s = _standardize_apply(X_val, mean, std)
         X_val_t, _ = _to_tensor(X_val, None, device)
-        loader = DataLoader(TensorDataset(X_val_t), batch_size=1024, shuffle=False)
+        loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
 
         probs = []
         model.eval()
@@ -774,7 +775,7 @@ class TorchClassifier:
     classes_: np.ndarray
     device: torch.device
 
-    def predict_proba(self, X: np.ndarray, batch_size: int = 1024) -> np.ndarray:
+    def predict_proba(self, X: np.ndarray, batch_size: int = 2156) -> np.ndarray:
         self.model.eval()
         #Xs = _standardize_apply(X, self.mean_, self.std_)
         X_t, _ = _to_tensor(X, None, self.device)
@@ -787,7 +788,7 @@ class TorchClassifier:
                 probs.append(prob)
         return np.vstack(probs)
 
-    def predict(self, X: np.ndarray, batch_size: int = 1024) -> np.ndarray:
+    def predict(self, X: np.ndarray, batch_size: int = 2156) -> np.ndarray:
         proba = self.predict_proba(X, batch_size=batch_size)
         idx = np.argmax(proba, axis=1)
         return self.classes_[idx]
@@ -804,7 +805,7 @@ def _train_one(
     lr: float = 1e-3,
     weight_decay: float = 1e-4,
     dropout: float = 0.0,
-    batch_size: int = 1024,
+    batch_size: int = 2156,
     max_epochs: int = 500,
     early_stopping: bool = True,
     patience: int = 50,
@@ -944,7 +945,7 @@ def train_torch_two_layer_classifier(
                 #mean, std = model.mean_, model.std_
                 #X_val_s = _standardize_apply(X_val, mean, std)
                 X_val_t, _ = _to_tensor(X_val, None, device)
-                loader = DataLoader(TensorDataset(X_val_t), batch_size=1024, shuffle=False)
+                loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
                 probs = []
                 model.eval()
                 with torch.no_grad():
@@ -978,7 +979,7 @@ def train_torch_two_layer_classifier(
         mean, std = model.mean_, model.std_
         X_val_s = _standardize_apply(X_val, mean, std)
         X_val_t, _ = _to_tensor(X_val_s, None, device)
-        loader = DataLoader(TensorDataset(X_val_t), batch_size=1024, shuffle=False)
+        loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
         probs = []
         model.eval()
         with torch.no_grad():
