@@ -3,6 +3,7 @@ Utilities for running benchmarking pipelines for genomic data transformations
 
 Functions exported
 - boxplot_from_cv_dicts
+- barplot_from_cv_dicts
 - train_linear_classifier
 - train_torch_two_layer_classifier
 - train_linear_classifier_multi
@@ -41,6 +42,7 @@ from torch.utils.data import TensorDataset, DataLoader, random_split
 
 __all__ = [
     "boxplot_from_cv_dicts",
+    "barplot_from_cv_dicts",
     "train_linear_classifier",
     "train_torch_two_layer_classifier",
     "train_linear_classifier_multi",
@@ -205,41 +207,6 @@ def train_mme_classifier_multi(
         device = torch.device("cpu")
     print(f'Using device : {device}')
 
-    # ── 1) Prepare data ────────────────────────────────────────────────────────
-    
-    # Handle list-of-arrays format:
-    # {"multiomics": {"X": [proteomics, transcriptomics], "y": y}}
-    first_key  = next(iter(data_dict))
-    entry      = data_dict[first_key]
-    X_list     = entry["X"]   # list of arrays, one per view
-    y_raw      = entry["y"]
-    
-    le    = LabelEncoder()
-    y_enc = le.fit_transform(np.asarray(y_raw))
-    n_classes = len(le.classes_)
-    
-    # Auto-assign view names from list position
-    # Override with view_names param if you want custom labels
-    view_names_auto = [f"View_{i}" for i in range(len(X_list))]
-    
-    X_by_view  = {name: np.asarray(X) for name, X in zip(view_names_auto, X_list)}
-    input_dims = {name: X.shape[1] for name, X in X_by_view.items()}
-    view_names = list(input_dims.keys())
-
-    # ── 2) CV splits ───────────────────────────────────────────────────────
-    skf = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=random_state)
-    cv_splits_list = list(skf.split(np.zeros(len(y_enc)), y_enc))
-
-    # ── 3) Hyperparameter grid ─────────────────────────────────────────────
-    grid: List[Dict[str, Any]] = [
-        {"view_emb": 16, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
-        {"view_emb": 16, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
-        {"view_emb": 32, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
-        {"view_emb": 32, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
-        {"view_emb": 16, "hidden": 64,  "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
-        {"view_emb": 32, "hidden": 128, "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
-    ]
-
     # ── Inner helpers ──────────────────────────────────────────────────────
     def _build_model(cfg):
         return MultiOmicEncoder(
@@ -366,65 +333,101 @@ def train_mme_classifier_multi(
         )
         return acc, f1, roc, score_time
 
-    # ── 4) CV loop ─────────────────────────────────────────────────────────
-    scores = {
-        k: []
-        for k in [
-            "fit_time",
-            "score_time",
-            "test_accuracy",
-            "test_f1_macro",
-            "test_roc_auc_ovr",
+
+    # ── 1) Prepare data ────────────────────────────────────────────────────────
+    
+    result = {}
+    
+    for exp_name, entry in data_dict.items():
+        print(f"\n{'='*50}")
+        print(f"Running experiment: {exp_name}")
+        print(f"{'='*50}")
+    
+        X_list = entry["X"]
+        y_raw  = entry["y"]
+    
+        le    = LabelEncoder()
+        y_enc = le.fit_transform(np.asarray(y_raw))
+        n_classes = len(le.classes_)
+    
+        view_names_auto = [f"View_{i}" for i in range(len(X_list))]
+        X_by_view  = {name: np.asarray(X) for name, X in zip(view_names_auto, X_list)}
+        input_dims = {name: X.shape[1] for name, X in X_by_view.items()}
+        view_names = list(input_dims.keys())
+
+        # ── 2) CV splits ───────────────────────────────────────────────────────
+        skf = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=random_state)
+        cv_splits_list = list(skf.split(np.zeros(len(y_enc)), y_enc))
+    
+        # ── 3) Hyperparameter grid ─────────────────────────────────────────────
+        grid: List[Dict[str, Any]] = [
+            {"view_emb": 16, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+            {"view_emb": 16, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+            {"view_emb": 32, "hidden": 64,  "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+            {"view_emb": 32, "hidden": 128, "lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.25},
+            {"view_emb": 16, "hidden": 64,  "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
+            {"view_emb": 32, "hidden": 128, "lr": 1e-4, "weight_decay": 1e-4, "dropout": 0.25},
         ]
-    }
 
-    for fold, (tr_idx, va_idx) in enumerate(cv_splits_list):
-        print(f"Fold {fold + 1}/{cv_splits} ...", end=" ")
-
-        X_tr_views = {name: X[tr_idx] for name, X in X_by_view.items()}
-        X_va_views = {name: X[va_idx] for name, X in X_by_view.items()}
-        y_tr, y_va = y_enc[tr_idx], y_enc[va_idx]
-
-        # Optional hyperparameter tuning via inner CV
-        if tune_hyperparams:
-            inner_skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=random_state)
-            in_tr, in_va = next(inner_skf.split(np.zeros(len(y_tr)), y_tr))
-
-            best_cfg, best_inner_acc = grid[0], -1.0
-            for cfg in grid:
-                m, _ = _train_one(
-                    {n: X[in_tr] for n, X in X_tr_views.items()},
-                    y_tr[in_tr],
-                    {n: X[in_va] for n, X in X_tr_views.items()},
-                    y_tr[in_va],
-                    cfg,
-                    max_epochs=100,
-                )
-                acc, _, _, _ = _evaluate(
-                    m,
-                    {n: X[in_va] for n, X in X_tr_views.items()},
-                    y_tr[in_va],
-                )
-                if acc > best_inner_acc:
-                    best_inner_acc, best_cfg = acc, cfg
-        else:
-            best_cfg = grid[0]
-
-        # Full fold training and evaluation
-        model, fit_time = _train_one(X_tr_views, y_tr, X_va_views, y_va, best_cfg)
-        acc, f1, roc, score_time = _evaluate(model, X_va_views, y_va)
-
-        scores["fit_time"].append(fit_time)
-        scores["score_time"].append(score_time)
-        scores["test_accuracy"].append(acc)
-        scores["test_f1_macro"].append(f1)
-        scores["test_roc_auc_ovr"].append(roc)
-
-        print(f"acc={acc:.3f}  f1={f1:.3f}  roc_auc={roc:.3f}")
-
-    # ── 5) Save (optional) ─────────────────────────────────────────────────
-    result = {"MultiOmicEncoder": scores}
-
+        # ── 4) CV loop ─────────────────────────────────────────────────────────
+        scores = {
+            k: []
+            for k in [
+                "fit_time",
+                "score_time",
+                "test_accuracy",
+                "test_f1_macro",
+                "test_roc_auc_ovr",
+            ]
+        }
+    
+        for fold, (tr_idx, va_idx) in enumerate(cv_splits_list):
+            print(f"Fold {fold + 1}/{cv_splits} ...", end=" ")
+    
+            X_tr_views = {name: X[tr_idx] for name, X in X_by_view.items()}
+            X_va_views = {name: X[va_idx] for name, X in X_by_view.items()}
+            y_tr, y_va = y_enc[tr_idx], y_enc[va_idx]
+    
+            # Optional hyperparameter tuning via inner CV
+            if tune_hyperparams:
+                inner_skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=random_state)
+                in_tr, in_va = next(inner_skf.split(np.zeros(len(y_tr)), y_tr))
+    
+                best_cfg, best_inner_acc = grid[0], -1.0
+                for cfg in grid:
+                    m, _ = _train_one(
+                        {n: X[in_tr] for n, X in X_tr_views.items()},
+                        y_tr[in_tr],
+                        {n: X[in_va] for n, X in X_tr_views.items()},
+                        y_tr[in_va],
+                        cfg,
+                        max_epochs=100,
+                    )
+                    acc, _, _, _ = _evaluate(
+                        m,
+                        {n: X[in_va] for n, X in X_tr_views.items()},
+                        y_tr[in_va],
+                    )
+                    if acc > best_inner_acc:
+                        best_inner_acc, best_cfg = acc, cfg
+            else:
+                best_cfg = grid[0]
+    
+            # Full fold training and evaluation
+            model, fit_time = _train_one(X_tr_views, y_tr, X_va_views, y_va, best_cfg)
+            acc, f1, roc, score_time = _evaluate(model, X_va_views, y_va)
+    
+            scores["fit_time"].append(fit_time)
+            scores["score_time"].append(score_time)
+            scores["test_accuracy"].append(acc)
+            scores["test_f1_macro"].append(f1)
+            scores["test_roc_auc_ovr"].append(roc)
+    
+            print(f"acc={acc:.3f}  f1={f1:.3f}  roc_auc={roc:.3f}")
+    
+        # ── 5) Save (optional) ─────────────────────────────────────────────────
+        result[exp_name] = scores
+    
     if save_path is not None:
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
         with open(save_path, "w") as f:
@@ -438,8 +441,6 @@ def train_mme_classifier_multi(
             )
 
     return result
-
-
 
 def train_torch_two_layer_classifier_multi(
     data_dict,
@@ -500,9 +501,9 @@ def train_torch_two_layer_classifier_multi(
 
     def eval_on_val(model, X_val, y_val, n_classes: int):
         # Standardize with model's stored mean_/std_, run forward pass, compute metrics
-        #mean, std = model.mean_, model.std_
-        #X_val_s = _standardize_apply(X_val, mean, std)
-        X_val_t, _ = _to_tensor(X_val, None, device)
+        mean, std = model.mean_, model.std_
+        X_val_s = _standardize_apply(X_val, mean, std)
+        X_val_t, _ = _to_tensor(X_val_s, None, device)
         loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
 
         probs = []
@@ -744,13 +745,13 @@ def _to_tensor(X: np.ndarray, y: Optional[np.ndarray] = None, device: Optional[t
     return X_t, y_t
 
 def _standardize_fit(X: np.ndarray):
-    mean = X.mean(axis=0, keepdims=True)
-    std = X.std(axis=0, keepdims=True)
+    mean = np.asarray(X, dtype = np.float64).mean(axis=0, keepdims=True)
+    std = np.asarray(X, dtype = np.float64).std(axis=0, keepdims=True)
     std = np.where(std == 0, 1.0, std)
     return mean, std
 
 def _standardize_apply(X: np.ndarray, mean: np.ndarray, std: np.ndarray):
-    return (X - mean) / std
+    return (np.asarray(X, dtype = np.float64) - mean) / std
 
 # ---------- Model and wrapper ----------
 
@@ -777,8 +778,8 @@ class TorchClassifier:
 
     def predict_proba(self, X: np.ndarray, batch_size: int = 2156) -> np.ndarray:
         self.model.eval()
-        #Xs = _standardize_apply(X, self.mean_, self.std_)
-        X_t, _ = _to_tensor(X, None, self.device)
+        Xs = _standardize_apply(X, self.mean_, self.std_)
+        X_t, _ = _to_tensor(Xs, None, self.device)
         loader = DataLoader(TensorDataset(X_t), batch_size=batch_size)
         probs = []
         with torch.no_grad():
@@ -814,11 +815,11 @@ def _train_one(
     device = device or _get_device()
 
     # Standardize using TRAIN ONLY
-    #mean, std = _standardize_fit(X_tr)
-    #X_trs = _standardize_apply(X_tr, mean, std)
-    #X_vs = None if X_val is None else _standardize_apply(X_val, mean, std)
+    mean, std = _standardize_fit(X_tr)
+    X_trs = _standardize_apply(X_tr, mean, std)
+    X_vs = None if X_val is None else _standardize_apply(X_val, mean, std)
 
-    Xtr_t, ytr_t = _to_tensor(X_tr, y_tr, device)
+    Xtr_t, ytr_t = _to_tensor(X_trs, y_tr, device)
     train_ds = TensorDataset(Xtr_t, ytr_t)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
 
@@ -874,8 +875,8 @@ def _train_one(
         model.load_state_dict(best_state)
 
     # Return model and also the train mean/std to be stored by caller
-    #model.mean_ = mean
-    #model.std_ = std
+    model.mean_ = mean
+    model.std_ = std
     return model, fit_time
 
 def _evaluate_probs(y_true: np.ndarray, proba: np.ndarray, classes_: np.ndarray) -> Dict[str, float]:
@@ -942,9 +943,9 @@ def train_torch_two_layer_classifier(
                     dropout=cfg["dropout"], early_stopping=True, patience=8, device=device
                 )
                 # Predict on val
-                #mean, std = model.mean_, model.std_
-                #X_val_s = _standardize_apply(X_val, mean, std)
-                X_val_t, _ = _to_tensor(X_val, None, device)
+                mean, std = model.mean_, model.std_
+                X_val_s = _standardize_apply(X_val, mean, std)
+                X_val_t, _ = _to_tensor(X_val_s, None, device)
                 loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
                 probs = []
                 model.eval()
