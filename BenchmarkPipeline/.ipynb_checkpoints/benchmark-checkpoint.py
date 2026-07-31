@@ -558,7 +558,7 @@ def train_torch_two_layer_classifier_multi(
         mean, std = model.mean_, model.std_
         X_val_s = _standardize_apply(X_val, mean, std)
         X_val_t, _ = _to_tensor(X_val_s, None, device)
-        loader = DataLoader(TensorDataset(X_val_t), batch_size=2156, shuffle=False)
+        loader = DataLoader(TensorDataset(X_val_t), batch_size=128, shuffle=False)
         probs = []
         model.eval()
         with torch.no_grad():
@@ -602,6 +602,7 @@ def train_torch_two_layer_classifier_multi(
                 dropout=_MLP_CFG["dropout"],
                 early_stopping=True,
                 patience=5,
+                batch_size=64,
                 device=device,
             )
 
