@@ -10,6 +10,8 @@ train_torch_two_layer_classifier_multi
 train_mme_classifier_multi
 metric_table
 cv_dict_to_excel
+plot_grouped_barplot
+plot_grouped_boxplot
 """
 
 import warnings
@@ -45,7 +47,9 @@ __all__ = [
     "train_torch_two_layer_classifier_multi",
     "train_mme_classifier_multi",
     "metric_table",
-    "cv_dict_to_excel"
+    "cv_dict_to_excel",
+    "plot_grouped_barplot",
+    "plot_grouped_boxplot"
 ]
 
 #── Fixed configs ───────────────────────────────────────────────────────────────
@@ -161,6 +165,71 @@ class TorchClassifier:
 
 #── Small utilities ─────────────────────────────────────────────────────────────
 
+def _split_key(key):
+    """'integration_nn' -> ('integration', 'nn'); 'single_linear' -> ('single', 'linear')."""
+    section, _, model = key.partition("_")
+    if not _:
+        raise ValueError(
+            f"Key '{key}' doesn't look like '{{section}}_{{model}}' "
+            "(e.g. 'single_linear', 'integration_nn')."
+        )
+    return section, model
+ 
+ 
+def _long_format(results, section, metric):
+    """Reshape the flat {section}_{model} dict into a tidy long-form
+    DataFrame with columns [model, category, value], restricted to the
+    requested section. NaNs are dropped automatically.
+    """
+    rows = []
+    for key, cat_dict in results.items():
+        key_section, model = _split_key(key)
+        if key_section != section:
+            continue
+        for category, metrics in cat_dict.items():
+            if metric not in metrics:
+                continue
+            for v in metrics[metric]:
+                if v is None or (isinstance(v, float) and np.isnan(v)):
+                    continue
+                rows.append({"model": model, "category": category, "value": v})
+    df = pd.DataFrame(rows)
+    if df.empty:
+        raise ValueError(
+            f"No data found for section='{section}', metric='{metric}'. "
+            "Check the metric name, and that at least one key in `results` "
+            f"starts with '{section}_'."
+        )
+    return df
+ 
+ 
+def _default_category_order(results, section):
+    for key, cat_dict in results.items():
+        key_section, _ = _split_key(key)
+        if key_section == section:
+            return list(cat_dict.keys())
+    raise ValueError(f"No key in `results` starts with '{section}_'.")
+ 
+ 
+def _default_model_order(results, section):
+    models = []
+    for key in results:
+        key_section, model = _split_key(key)
+        if key_section == section and model not in models:
+            models.append(model)
+    return models
+ 
+ 
+def _finish_axes(ax, category_order, n_models, ylabel, metric, title):
+    ax.set_xlabel("")
+    ax.set_ylabel(ylabel or metric.replace("test_", "").replace("_", " ").title())
+    if title:
+        ax.set_title(title)
+    ax.set_xticks(range(len(category_order)))
+    ax.set_xticklabels(category_order, rotation=20, ha="right")
+    handles, labels = ax.get_legend_handles_labels()
+    ax.legend(handles[:n_models], labels[:n_models], title="Model", frameon=False)
+    sns.despine(ax=ax)
 
 def _get_device() -> torch.device:
     if torch.cuda.is_available():
@@ -273,8 +342,6 @@ def _train_one(
     model.std_ = std
     return model, time.time() - start
 
-
-
 def _evaluate_probs(
     y_true: np.ndarray,
     proba: np.ndarray,
@@ -295,6 +362,88 @@ def _evaluate_probs(
 
 
 #── Exported functions ──────────────────────────────────────────────────────────
+
+def plot_grouped_boxplot(
+    results,
+    section,
+    metric="test_f1_macro",
+    category_order=None,
+    model_order=None,
+    palette=None,
+    ylabel=None,
+    title=None,
+    show_points=True,
+    ax=None,
+):
+    """Grouped boxplot: x = category (e.g. Omics, +SNP, +PRS...), hue = model
+    architecture (e.g. linear vs nn vs encoder), one box per (category, model).
+ 
+    results : the flat {section}_{model} dict described in the module docstring
+    section : "single" or "integration"
+    metric  : e.g. "test_f1_macro", "test_accuracy", "test_roc_auc_ovr"
+    """
+    df = _long_format(results, section, metric)
+    category_order = category_order or _default_category_order(results, section)
+    model_order = model_order or _default_model_order(results, section)
+ 
+    if ax is None:
+        _, ax = plt.subplots(figsize=(max(6, 1.3 * len(category_order)), 5))
+ 
+    sns.boxplot(
+        data=df, x="category", y="value", hue="model",
+        order=category_order, hue_order=model_order,
+        palette=palette, ax=ax, showfliers=not show_points,
+        width=0.7, linewidth=1.2,
+    )
+    if show_points:
+        sns.stripplot(
+            data=df, x="category", y="value", hue="model",
+            order=category_order, hue_order=model_order,
+            dodge=True, ax=ax, size=3.5, palette=["0.25"] * len(model_order),
+            alpha=0.7, legend=False,
+        )
+    _finish_axes(ax, category_order, len(model_order), ylabel, metric, title)
+    return ax
+ 
+ 
+def plot_grouped_barplot(
+    results,
+    section,
+    metric="test_f1_macro",
+    category_order=None,
+    model_order=None,
+    palette=None,
+    ylabel=None,
+    title=None,
+    show_points=True,
+    err_type="se",  # "se", "sd", or "ci"
+    ax=None,
+):
+    """Grouped bar plot (mean +/- error), same grouping as plot_grouped_boxplot."""
+    df = _long_format(results, section, metric)
+    category_order = category_order or _default_category_order(results, section)
+    model_order = model_order or _default_model_order(results, section)
+ 
+    errorbar = {"se": ("se", 1), "sd": "sd", "ci": ("ci", 95)}[err_type]
+ 
+    if ax is None:
+        _, ax = plt.subplots(figsize=(max(6, 1.3 * len(category_order)), 5))
+ 
+    sns.barplot(
+        data=df, x="category", y="value", hue="model",
+        order=category_order, hue_order=model_order,
+        palette=palette, ax=ax, errorbar=errorbar,
+        capsize=0.08, err_kws={"linewidth": 1.2, "color": "0.2"},
+    )
+    if show_points:
+        sns.stripplot(
+            data=df, x="category", y="value", hue="model",
+            order=category_order, hue_order=model_order,
+            dodge=True, ax=ax, size=3.5, palette=["0.25"] * len(model_order),
+            alpha=0.7, legend=False,
+        )
+    _finish_axes(ax, category_order, len(model_order), ylabel, metric, title)
+    return ax
 
 def cv_dict_to_excel(results_dict, column_name, filepath=None):
     """
