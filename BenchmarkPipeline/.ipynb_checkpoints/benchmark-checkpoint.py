@@ -9,6 +9,7 @@ train_linear_classifier_multi
 train_torch_two_layer_classifier_multi
 train_mme_classifier_multi
 metric_table
+cv_dict_to_excel
 """
 
 import warnings
@@ -44,6 +45,7 @@ __all__ = [
     "train_torch_two_layer_classifier_multi",
     "train_mme_classifier_multi",
     "metric_table",
+    "cv_dict_to_excel"
 ]
 
 #── Fixed configs ───────────────────────────────────────────────────────────────
@@ -294,6 +296,74 @@ def _evaluate_probs(
 
 #── Exported functions ──────────────────────────────────────────────────────────
 
+def cv_dict_to_excel(results_dict, column_name, filepath=None):
+    """
+    Creates or updates an Excel workbook with one sheet per metric, where each row is a model/feature set and each column is a named experiment run.
+    Cell values are formatted as "mean ± std" (rounded to 2 d.p.).
+
+    Parameters
+    ----------
+    results_dict : dict
+        Nested dict where outer keys are row labels (e.g. model/feature names)
+        and inner keys are metric names mapping to lists of per-fold scores.
+    column_name : str
+        Header for the new column being added (e.g. the experiment name).
+    filepath : str or Path, optional
+        Path to an existing or target Excel file.
+        Defaults to 'results.xlsx' in the current directory.
+
+    Returns
+    -------
+    Path
+        The path of the written Excel file.
+    """
+    filepath = Path(filepath) if filepath else Path("results.xlsx")
+
+    # Derive inner keys from the first outer entry
+    first_outer = next(iter(results_dict))
+    inner_keys = list(results_dict[first_outer].keys())
+
+    # ── Compute mean ± std for every (outer_key, metric) pair ──────────────
+    summary = {}
+    for outer_key, metrics in results_dict.items():
+        summary[outer_key] = {}
+        for inner_key, values in metrics.items():
+            arr = np.array(values, dtype=float)
+            n_valid = int(np.sum(~np.isnan(arr)))
+
+            if n_valid == 0:
+                summary[outer_key][inner_key] = "N/A"
+            else:
+                mean_val = np.nanmean(arr)
+                # ddof=1 (sample std); if only one valid value std defaults to 0
+                std_val = np.nanstd(arr, ddof=1) if n_valid > 1 else 0.0
+                summary[outer_key][inner_key] = f"{mean_val:.2f} ± {std_val:.2f}"
+
+    # ── Load existing sheets (if the file already exists) ──────────────────
+    existing_sheets = {}
+    if filepath.exists():
+        existing_sheets = pd.read_excel(filepath, sheet_name=None, index_col=0)
+
+    # ── Write / update one sheet per inner key ─────────────────────────────
+    with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
+        for inner_key in inner_keys:
+            new_col = pd.Series(
+                {outer_key: summary[outer_key][inner_key] for outer_key in results_dict},
+                name=column_name,
+            )
+
+            if inner_key in existing_sheets:
+                df = existing_sheets[inner_key].copy()
+                df[column_name] = new_col  # pandas aligns on index
+            else:
+                df = pd.DataFrame({column_name: new_col})
+
+            df.index.name = None
+            sheet_name = inner_key[:31]  # Excel sheet-name limit
+            df.to_excel(writer, sheet_name=sheet_name)
+
+    print(f"Results written to '{filepath}'")
+    return filepath
 
 def metric_table(
     results: dict,
